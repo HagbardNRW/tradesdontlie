@@ -23,6 +23,9 @@ import {
   type RawTicker
 } from "./api.js";
 import { atr, average, berlinTime, ema, fmt, goldenPocket, pct, splitClosed } from "./indicators.js";
+import { buildPlan, fetchMarketFacts, pineScript, type SetupPlan } from "./setup.js";
+import { writeFile } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true } as const;
 
@@ -533,6 +536,120 @@ Example: "Regelcheck SOL short, Welle 64.71 bis 51.71" -> symbol="SOLUSDT", dire
         );
       }
       return text(lines.filter(l => l !== undefined).join("\n"));
+    }
+  );
+
+  // ---------------- TradingView helper ----------------
+
+  const setupFields = {
+    symbol: symbolField,
+    direction: z.enum(["long", "short"]).describe("Trade direction"),
+    swing_high: z.number().positive().describe("High of the last wave"),
+    swing_low: z.number().positive().describe("Low of the last wave"),
+    entry: z.number().positive().optional().describe("Own entry; default = near edge of the golden pocket"),
+    wick_extreme: z.number().positive().optional().describe("Wick end of the trigger candle; default = far edge of the zone (provisional stop)"),
+    stop_buffer_atr: z.number().min(0.3).max(0.5).default(0.5).describe("Stop buffer as a multiple of ATR(14) 5m, 0.3 to 0.5"),
+    tp1: z.number().positive().optional().describe("Next counter zone; default = 0.382 fib of the wave"),
+    tp2: z.number().positive().optional().describe("Second counter zone; default = wave extreme"),
+    atr_5m: z.number().positive().optional().describe("Manual ATR(14) 5m if Bitget is not reachable"),
+    vol_avg_15m: z.number().positive().optional().describe("Manual 15m volume average (20 candles)"),
+    taker_fee: z.number().min(0).max(0.01).optional().describe("Manual taker fee rate, e.g. 0.0006")
+  };
+  const SetupSchema = z.strictObject(setupFields);
+  type SetupArgs = z.infer<typeof SetupSchema>;
+
+  const makePlan = async (a: SetupArgs, productType: ProductType, signal: AbortSignal): Promise<SetupPlan> => {
+    const sym = normalizeSymbol(a.symbol, productType);
+    const needsMarket = a.atr_5m === undefined || a.vol_avg_15m === undefined || a.taker_fee === undefined;
+    const facts = needsMarket ? await fetchMarketFacts(sym, productType, signal) : undefined;
+    return buildPlan({ ...a, symbol: sym }, facts);
+  };
+
+  const planText = (p: SetupPlan) => {
+    const lines = [
+      `# ${p.symbol} ${p.direction.toUpperCase()} | ${p.tv_symbol}`,
+      p.price !== undefined ? `Kurs ${fmt(p.price)} | ${p.data_source} | ${berlinTime(p.price_time ?? Date.now())} (Berlin)` : `Datenquelle: ${p.data_source}`,
+      `Zone (Golden Pocket 61,8–65 %): ${p.zone_from} bis ${p.zone_to}`,
+      `Entry ${p.entry} | SL ${p.stop} (Docht/Kante ${p.stop_reference} + ${fmt(p.stop_buffer)} Puffer) | TP1 ${p.tp1} | TP2 ${p.tp2}`,
+      `CRV TP1 ${p.crv_tp1.toFixed(2)} | CRV TP2 ${p.crv_tp2.toFixed(2)} ${p.fees_included ? "inkl. Gebühren" : "OHNE Gebühren"} → ${p.crv_ok ? "Regel 1:2 erfüllt" : "unter 1:2"}`,
+      p.vol_threshold_1_3 ? `Trigger-Volumen 15m: mindestens ${fmt(p.vol_threshold_1_3)} (1,3×), Bonus ab ${fmt(p.vol_threshold_1_5!)} (1,5×)` : "Trigger-Volumen: nicht abrufbar",
+      `Ziele: ${p.tp_source}`,
+      "",
+      "Alarme:",
+      ...p.alarms.map(a => `- ${a.name}: ${a.condition} ${a.price}`),
+      ...(p.warnings.length ? ["", "Hinweise:", ...p.warnings.map(w => `- ${w}`)] : [])
+    ];
+    return lines.join("\n");
+  };
+
+  server.registerTool(
+    "tv_plan_setup",
+    {
+      title: "Plan a setup for TradingView",
+      description: `Turns a wave into a complete rulebook plan for one symbol: golden pocket zone, entry, stop behind the wick plus 0.3–0.5 × ATR(5m) (moved past round numbers), TP1/TP2, CRV incl. Bitget fees, 15m trigger volume threshold, and the alert list (zone, invalidation, SL, 75 % to TP1, TP1, TP2).
+Market numbers come from Bitget; if Bitget is unreachable pass atr_5m (and optionally vol_avg_15m, taker_fee) manually.
+It does not judge the BTC filter or the trigger. Use tv_pine_script to draw several plans in TradingView.
+Example: "SOL short, Welle 64.71 bis 51.71" -> symbol="SOLUSDT", direction="short", swing_high=64.71, swing_low=51.71.`,
+      inputSchema: z.strictObject({ ...setupFields, product_type: productTypeField, response_format: formatField }),
+      annotations: READ_ONLY
+    },
+    async (args, ctx) => {
+      const plan = await makePlan(args, args.product_type, ctx.mcpReq.signal);
+      if (args.response_format === "json") return json(plan as unknown as Record<string, unknown>);
+      return text(planText(plan));
+    }
+  );
+
+  server.registerTool(
+    "tv_pine_script",
+    {
+      title: "Export setups as a TradingView Pine Script",
+      description: `Builds plans for one or more symbols (same inputs as tv_plan_setup) and returns ONE Pine Script v6 indicator.
+Add it to every chart tab: each tab draws only the plan of its own symbol (zone box, entry, SL, TP1, TP2) and fires alerts for zone touch, 15m trigger (close back through the edge, wick, colour, volume ≥ 1.3×), invalidation, SL, 75 % to TP1, TP1 and TP2.
+In TradingView: Pine Editor → paste → Add to chart; then per tab one alert with condition "Any alert() function call".
+Optional save_path writes the script to a .pine file (absolute path).`,
+      inputSchema: z.strictObject({
+        setups: z.array(SetupSchema).min(1).max(20).describe("One entry per symbol"),
+        product_type: productTypeField,
+        title: z.string().min(3).max(60).default("HagbardNRW – Setup-Zonen").describe("Indicator name in TradingView"),
+        save_path: z.string().optional().describe("Absolute path for a .pine file, e.g. /Users/andi/Desktop/setups.pine")
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }
+    },
+    async ({ setups, product_type, title, save_path }, ctx) => {
+      const plans: SetupPlan[] = [];
+      const failed: string[] = [];
+      for (const s of setups) {
+        try {
+          plans.push(await makePlan(s, product_type, ctx.mcpReq.signal));
+        } catch (e) {
+          failed.push(`${s.symbol}: ${(e as Error).message}`);
+        }
+      }
+      if (!plans.length) return { isError: true, content: [{ type: "text" as const, text: `Kein Setup berechnet.\n${failed.join("\n")}` }] };
+      const code = pineScript(plans, title.replace(/"/g, "'"));
+      let saved = "";
+      if (save_path) {
+        if (!isAbsolute(save_path) || !save_path.endsWith(".pine")) {
+          saved = "Nicht gespeichert: save_path muss ein absoluter Pfad auf .pine sein.";
+        } else {
+          await writeFile(save_path, code, "utf8");
+          saved = `Gespeichert unter ${save_path}.`;
+        }
+      }
+      const summary = [
+        `Pine-Script für ${plans.length} Setup(s): ${plans.map(p => `${p.symbol} ${p.direction}`).join(", ")}.`,
+        ...plans.map(planText),
+        ...(failed.length ? ["", "Nicht berechnet:", ...failed] : []),
+        saved,
+        "",
+        "So geht's: Pine Editor öffnen, Code einfügen, \"Zum Chart hinzufügen\". In jedem Tab einen Alarm mit Bedingung \"" + title + "\" → \"Jeder alert()-Funktionsaufruf\" anlegen.",
+        "",
+        "```pine",
+        code,
+        "```"
+      ];
+      return text(summary.filter(Boolean).join("\n\n"));
     }
   );
 

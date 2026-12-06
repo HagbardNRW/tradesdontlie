@@ -1,8 +1,36 @@
 # bitget-mcp-server
 
-Read-only MCP server for **Bitget futures market data**. It uses only public endpoints, so it needs no API key and **cannot place orders**.
+MCP server with two parts:
 
-## Tools
+1. **TradingView helper**: turns a wave into a full rulebook plan (golden pocket, entry, stop behind the wick + ATR buffer, TP1/TP2, CRV incl. fees, trigger volume, alerts) and exports all plans as **one Pine Script** that draws the zones in every chart tab and fires the alerts.
+2. **Bitget futures market data**, read-only, from public endpoints. No API key, **cannot place orders**.
+
+## TradingView helper
+
+| Tool | What it does |
+|---|---|
+| `tv_plan_setup` | Plan for one symbol: zone, entry, SL, TP1, TP2, CRV, volume threshold, alert list |
+| `tv_pine_script` | Plans for up to 20 symbols as one Pine Script v6 indicator (optionally saved as a `.pine` file) |
+
+Example: "Zeichne SOL short, Welle 64,71 bis 51,71, und BTC short, Welle 45.370 bis 40.784" → `tv_pine_script` with two setups.
+
+How the levels are computed:
+- **Zone:** golden pocket 61.8–65 % of the wave.
+- **Entry:** the zone edge the price reaches first, unless you pass `entry`.
+- **Stop:** behind `wick_extreme` (the trigger candle's wick end), or before the trigger behind the far edge of the zone, plus 0.3–0.5 × ATR(14) 5m. If a round number sits right at the stop, the stop moves past it.
+- **Targets:** without `tp1`/`tp2` it falls back to the 0.382 fib and the wave extreme. Replace these with real counter zones (FVG, POC, golden pocket of the other side).
+- **CRV:** includes the Bitget taker fee for entry and exit and warns when it is below 1:2.
+
+In TradingView:
+1. Pine Editor → paste the script → Add to chart. Add the indicator in every tab; each tab draws only the plan of its own symbol (`BITGET:SOLUSDT.P` → plan `SOLUSDT`).
+2. In each tab create one alert: condition = the indicator → "Any alert() function call". It then alerts on zone touch, 15m trigger (close back through the edge, wick, candle colour, volume ≥ 1.3× of the 20-candle average), close beyond the zone, SL, 75 % of the way to TP1, TP1 and TP2.
+3. The trigger alert uses the chart's candles, so keep that tab on 15m.
+
+The helper does not judge the BTC filter, the structure or the score. That stays your check.
+
+If Bitget is not reachable, pass `atr_5m` (and optionally `vol_avg_15m`, `taker_fee`) manually.
+
+## Bitget market data
 
 | Tool | What it returns |
 |---|---|
